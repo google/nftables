@@ -230,7 +230,8 @@ func (monitor *Monitor) monitor() {
 				continue
 			}
 			msgType := msg.Header.Type & 0x00ff
-			if monitor.monitorFlags&1<<msgType == 0 {
+			// NEWGEN closes a batch, so it must pass whatever the filter is.
+			if msgType != unix.NFT_MSG_NEWGEN && monitor.monitorFlags&(1<<msgType) == 0 {
 				continue
 			}
 			switch msgType {
