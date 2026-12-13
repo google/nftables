@@ -9,10 +9,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
 	"github.com/google/nftables/internal/nftest"
+	"golang.org/x/sys/unix"
 )
 
 func ExampleNewMonitor() {
@@ -161,5 +163,66 @@ func TestMonitor(t *testing.T) {
 	}
 	if len(gotRule.Exprs) != len(rule.Exprs) {
 		t.Fatal("no want rule")
+	}
+}
+
+func TestMonitorObjectFilter(t *testing.T) {
+	c, newNS := nftest.OpenSystemConn(t, *enableSysTests)
+	defer nftest.CleanupSystemConn(t, newNS)
+	c.FlushRuleset()
+	defer c.FlushRuleset()
+
+	// MonitorObjectRules does not include the NFT_MSG_NEWTABLE bit (bit 0),
+	// which is the case the filter used to get wrong.
+	monitor := nftables.NewMonitor(
+		nftables.WithMonitorAction(nftables.MonitorActionAny),
+		nftables.WithMonitorObject(nftables.MonitorObjectRules),
+	)
+	events, err := c.AddGenerationalMonitor(monitor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer monitor.Close()
+
+	filter := c.AddTable(&nftables.Table{
+		Family: nftables.TableFamilyIPv4,
+		Name:   "filter",
+	})
+	input := c.AddChain(&nftables.Chain{
+		Name:     "input",
+		Table:    filter,
+		Type:     nftables.ChainTypeFilter,
+		Hooknum:  nftables.ChainHookInput,
+		Priority: nftables.ChainPriorityFilter,
+	})
+	c.AddRule(&nftables.Rule{
+		Table: filter,
+		Chain: input,
+		Exprs: []expr.Any{&expr.Verdict{Kind: expr.VerdictAccept}},
+	})
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case ev, ok := <-events:
+		if !ok {
+			t.Fatal("monitor channel closed before any event")
+		}
+		if ev.GeneratedBy.Type != nftables.MonitorEventType(unix.NFT_MSG_NEWGEN) {
+			t.Fatalf("GeneratedBy.Type = %d, want NFT_MSG_NEWGEN", ev.GeneratedBy.Type)
+		}
+		var got []nftables.MonitorEventType
+		for _, change := range ev.Changes {
+			if change.Error != nil {
+				t.Fatalf("monitor err: %v", change.Error)
+			}
+			got = append(got, change.Type)
+		}
+		if len(got) != 1 || got[0] != nftables.MonitorEventTypeNewRule {
+			t.Fatalf("changes = %v, want only MonitorEventTypeNewRule (%d)", got, nftables.MonitorEventTypeNewRule)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the rule event")
 	}
 }
